@@ -1,0 +1,9 @@
+frontend/node_modules
+frontend/dist
+web_vault_data
+server_data
+temp_uploads
+temp_downloads
+__pycache__
+*.pyc
+.git

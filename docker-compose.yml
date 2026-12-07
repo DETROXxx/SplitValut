@@ -1,0 +1,25 @@
+services:
+  splitvault:
+    build: .
+    container_name: splitvault-sandbox
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - splitvault_isolated_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=512M,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - SPLITVAULT_SECRET_KEY=${SPLITVAULT_SECRET_KEY}
+      - SPLITVAULT_SECRET_KEY=2d7ca6aaf78c569879336268e2f5fb383a9da1e70c41afe15fcca64bd191a346
+      - MAX_UPLOAD_MB=1024
+      - ALLOW_REGISTRATION=true
+      - COOKIE_SECURE=false
+
+volumes:
+  splitvault_isolated_data:

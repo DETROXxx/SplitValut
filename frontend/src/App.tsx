@@ -1,5 +1,10 @@
 import { useEffect, useState, useRef } from "react";
 
+interface User {
+  id: string;
+  username: string;
+}
+
 interface VersionItem {
   version: string;
   original_bytes: number | null;
@@ -12,6 +17,7 @@ interface VaultStatus {
   main_store_bytes: number;
   private_vault_bytes: number;
   workers: number;
+  max_upload_mb?: number;
 }
 
 interface UncompressResult {
@@ -33,6 +39,13 @@ function formatBytes(bytes: number | null | undefined): string {
 }
 
 export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [version, setVersion] = useState("");
@@ -50,76 +63,122 @@ export default function App() {
   const refreshStatus = async () => {
     try {
       const res = await fetch("/api/status");
+      if (res.status === 401) {
+        setUser(null);
+        return;
+      }
       if (!res.ok) throw new Error("Failed to fetch vault status");
-      const data: VaultStatus = await res.json();
-      setStatus(data);
+      setStatus(await res.json());
     } catch (err) {
       setMessage({ text: `Connection error: ${(err as Error).message}`, isError: true });
     }
   };
 
   useEffect(() => {
-    refreshStatus();
+    fetch("/api/auth/me")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((u) => {
+        setUser(u);
+        setAuthChecked(true);
+      })
+      .catch(() => setAuthChecked(true));
   }, []);
+
+  useEffect(() => {
+    if (user) refreshStatus();
+  }, [user]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const endpoint = authMode === "login" ? "/api/auth/login" : "/api/auth/register";
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setAuthError(data.detail || "Authentication failed.");
+      return;
+    }
+    setUser(data);
+    setUsername("");
+    setPassword("");
+  };
+
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST" });
+    setUser(null);
+    setStatus(null);
+    setMessage(null);
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files?.[0] ?? null;
     setFile(selected);
-    if (selected && !version.trim()) {
-      setVersion(selected.name);
-    }
+    if (selected && !version.trim()) setVersion(selected.name);
   };
 
-  const handleUpload = () => {
+  const handleUpload = async () => {
     if (!file || !version.trim()) {
       setMessage({ text: "Select a file and enter a version tag.", isError: true });
       return;
     }
 
+    const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB per chunk
     setUploading(true);
     setUploadPct(0);
-    setMessage({ text: "Uploading and compressing (Merkle-verifying)..." });
+    setMessage({ text: `Starting chunked upload (${formatBytes(file.size)})...` });
 
-    const formData = new FormData();
-    formData.append("version", version.trim());
-    formData.append("file", file);
+    let uploadId: string | null = null;
+    try {
+      const initFd = new FormData();
+      initFd.append("version", version.trim());
+      initFd.append("filename", file.name);
+      const initRes = await fetch("/api/upload/init", { method: "POST", body: initFd });
+      if (!initRes.ok) throw new Error((await initRes.json()).detail || "Failed to start upload");
+      uploadId = (await initRes.json()).upload_id;
 
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/upload");
+      let offset = 0;
+      while (offset < file.size) {
+        const end = Math.min(offset + CHUNK_SIZE, file.size);
+        const chunkFd = new FormData();
+        chunkFd.append("upload_id", uploadId!);
+        chunkFd.append("chunk", file.slice(offset, end), file.name);
 
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        setUploadPct(Math.round((ev.loaded / ev.total) * 100));
+        const chunkRes = await fetch("/api/upload/chunk", { method: "POST", body: chunkFd });
+        if (!chunkRes.ok) throw new Error((await chunkRes.json()).detail || "Chunk upload failed");
+
+        offset = end;
+        setUploadPct(Math.round((offset / file.size) * 100));
       }
-    };
 
-    xhr.onload = () => {
-      setUploading(false);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        const data = JSON.parse(xhr.responseText);
-        setMessage({
-          text: `Uploaded '${data.version}' | Before: ${formatBytes(data.original_bytes)} → After: ${formatBytes(data.compressed_bytes)} | Time: ${data.time_sec} s`,
-        });
-        setVersion("");
-        setFile(null);
-        setUploadPct(0);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        refreshStatus();
-      } else {
-        let detail = "Upload failed";
-        try {
-          detail = JSON.parse(xhr.responseText).detail || detail;
-        } catch {}
-        setMessage({ text: `Error: ${detail}`, isError: true });
+      setMessage({ text: "Upload complete. Compressing & Merkle-verifying on server..." });
+      const doneFd = new FormData();
+      doneFd.append("upload_id", uploadId!);
+      const doneRes = await fetch("/api/upload/complete", { method: "POST", body: doneFd });
+      const data = await doneRes.json();
+      if (!doneRes.ok) throw new Error(data.detail || "Compression failed");
+
+      setMessage({
+        text: `Uploaded '${data.version}' | Before: ${formatBytes(data.original_bytes)} → After: ${formatBytes(data.compressed_bytes)} | Time: ${data.time_sec} s`,
+      });
+      setVersion("");
+      setFile(null);
+      setUploadPct(0);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      refreshStatus();
+    } catch (err) {
+      if (uploadId) {
+        const abortFd = new FormData();
+        abortFd.append("upload_id", uploadId);
+        fetch("/api/upload/abort", { method: "POST", body: abortFd }).catch(() => {});
       }
-    };
-
-    xhr.onerror = () => {
+      setMessage({ text: `Error: ${(err as Error).message}`, isError: true });
+    } finally {
       setUploading(false);
-      setMessage({ text: "Network error during upload.", isError: true });
-    };
-
-    xhr.send(formData);
+    }
   };
 
   const handleDelete = async (ver: string) => {
@@ -139,7 +198,6 @@ export default function App() {
       setUncompMsg({ text: "Select a .svault compressed file first.", isError: true });
       return;
     }
-
     setUncompressing(true);
     setUncompResult(null);
     setUncompMsg({ text: "Uncompressing and verifying Merkle Root..." });
@@ -158,7 +216,6 @@ export default function App() {
       });
       setSvaultFile(null);
       if (svaultInputRef.current) svaultInputRef.current.value = "";
-
       window.location.href = data.download_url;
     } catch (err) {
       setUncompMsg({ text: `Error: ${(err as Error).message}`, isError: true });
@@ -167,13 +224,62 @@ export default function App() {
     }
   };
 
+  if (!authChecked) {
+    return <div style={{ ...styles.page, textAlign: "center", paddingTop: "5rem" }}>Loading SplitVault...</div>;
+  }
+
+  if (!user) {
+    return (
+      <div style={{ ...styles.page, maxWidth: 420, paddingTop: "5rem" }}>
+        <div style={styles.card}>
+          <h2 style={{ marginTop: 0 }}>SplitVault {authMode === "login" ? "Sign In" : "Create Account"}</h2>
+          <form onSubmit={handleAuthSubmit} style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+            <input
+              type="text"
+              placeholder="Username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+              style={styles.input}
+            />
+            <input
+              type="password"
+              placeholder="Password (6+ chars)"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              style={styles.input}
+            />
+            <button type="submit" style={styles.primaryBtn}>
+              {authMode === "login" ? "Sign In" : "Register"}
+            </button>
+          </form>
+          {authError && <div style={{ color: "#ef4444", marginTop: "0.75rem", fontSize: "0.9rem" }}>{authError}</div>}
+          <div style={{ marginTop: "1rem", fontSize: "0.85rem", color: "#94a3b8" }}>
+            {authMode === "login" ? "Need an account? " : "Already have an account? "}
+            <button
+              onClick={() => { setAuthMode(authMode === "login" ? "register" : "login"); setAuthError(null); }}
+              style={{ background: "none", border: "none", color: "#38bdf8", cursor: "pointer", padding: 0 }}
+            >
+              {authMode === "login" ? "Register" : "Sign In"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={styles.page}>
       <header style={styles.header}>
         <h1 style={{ margin: 0, fontSize: "1.75rem" }}>SplitVault Console</h1>
-        <span style={styles.badge}>
-          {status ? `${status.workers} CPU Cores Active` : "Connecting..."}
-        </span>
+        <div style={{ display: "flex", gap: "0.75rem", alignItems: "center" }}>
+          <span style={{ color: "#94a3b8", fontSize: "0.9rem" }}>{user.username}</span>
+          <span style={styles.badge}>
+            {status ? `${status.workers} CPU Cores Active` : "Connecting..."}
+          </span>
+          <button onClick={handleLogout} style={styles.secondaryBtn}>Logout</button>
+        </div>
       </header>
 
       <section style={styles.grid}>
@@ -191,9 +297,10 @@ export default function App() {
         </div>
       </section>
 
-      {/* Upload & Compress */}
       <section style={{ ...styles.card, marginBottom: "1.5rem" }}>
-        <h3 style={{ marginTop: 0 }}>Upload & Compress File</h3>
+        <h3 style={{ marginTop: 0 }}>
+          Upload & Compress File {status?.max_upload_mb ? `(Max ${status.max_upload_mb} MB)` : ""}
+        </h3>
         <div style={styles.row}>
           <input ref={fileInputRef} type="file" onChange={handleFileChange} style={styles.input} />
           <input
@@ -207,13 +314,11 @@ export default function App() {
             {uploading ? `Uploading ${uploadPct}%` : "Upload"}
           </button>
         </div>
-
         {uploading && (
           <div style={styles.progressTrack}>
             <div style={{ ...styles.progressFill, width: `${uploadPct}%` }} />
           </div>
         )}
-
         {message && (
           <div style={{ marginTop: "0.75rem", fontSize: "0.9rem", color: message.isError ? "#ef4444" : "#22c55e" }}>
             {message.text}
@@ -221,7 +326,6 @@ export default function App() {
         )}
       </section>
 
-      {/* Uncompress .svault */}
       <section style={{ ...styles.card, marginBottom: "1.5rem" }}>
         <h3 style={{ marginTop: 0 }}>Uncompress a SplitVault File (.svault)</h3>
         <div style={styles.row}>
@@ -236,7 +340,6 @@ export default function App() {
             {uncompressing ? "Uncompressing..." : "Uncompress & Download"}
           </button>
         </div>
-
         {uncompMsg && (
           <div style={{ marginTop: "0.75rem", fontSize: "0.9rem", color: uncompMsg.isError ? "#ef4444" : "#22c55e" }}>
             {uncompMsg.text}
@@ -251,7 +354,6 @@ export default function App() {
         )}
       </section>
 
-      {/* Stored Versions */}
       <section style={styles.card}>
         <h3 style={{ marginTop: 0 }}>Stored Versions</h3>
         <table style={styles.table}>
@@ -267,9 +369,7 @@ export default function App() {
           <tbody>
             {!status || status.versions.length === 0 ? (
               <tr>
-                <td colSpan={5} style={{ ...styles.td, color: "#94a3b8" }}>
-                  No versions stored yet.
-                </td>
+                <td colSpan={5} style={{ ...styles.td, color: "#94a3b8" }}>No versions stored yet.</td>
               </tr>
             ) : (
               status.versions.map((item) => (
@@ -291,9 +391,7 @@ export default function App() {
                     >
                       Original
                     </a>
-                    <button onClick={() => handleDelete(item.version)} style={styles.dangerBtn}>
-                      Delete
-                    </button>
+                    <button onClick={() => handleDelete(item.version)} style={styles.dangerBtn}>Delete</button>
                   </td>
                 </tr>
               ))
