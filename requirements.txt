@@ -5,3 +5,4 @@ zstandard
 cryptography
 numba
 numpy
+Pillow

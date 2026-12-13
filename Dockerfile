@@ -10,9 +10,16 @@ RUN npm run build
 FROM python:3.11-slim
 WORKDIR /app
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libjxl-tools \
+    flac \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --default-timeout=300 --retries 10 -r requirements.txt
-COPY engine.py app.py ./
+
+COPY engine.py media_pipeline.py app.py ./
 COPY --from=frontend-builder /ui/dist ./frontend/dist
 
 RUN useradd --create-home --shell /usr/sbin/nologin svuser \

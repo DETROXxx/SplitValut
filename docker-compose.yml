@@ -15,11 +15,8 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      - SPLITVAULT_SECRET_KEY=${SPLITVAULT_SECRET_KEY}
-      - SPLITVAULT_SECRET_KEY=2d7ca6aaf78c569879336268e2f5fb383a9da1e70c41afe15fcca64bd191a346
-      - MAX_UPLOAD_MB=1024
-      - ALLOW_REGISTRATION=true
-      - COOKIE_SECURE=false
+      - SPLITVAULT_DATA_DIR=/data
+      - MAX_UPLOAD_MB=100
 
 volumes:
   splitvault_isolated_data:
