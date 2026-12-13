@@ -28,7 +28,47 @@ interface UncompressResult {
 
 type UploadVisualState = "idle" | "ready" | "uploading" | "processing" | "done" | "error";
 
-const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
+const ENV_API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
+const STORAGE_KEY = "sv_api_base";
+
+function normalizeApiUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+function getInitialApiBase(): string {
+  if (typeof window === "undefined") return ENV_API_BASE;
+  const params = new URLSearchParams(window.location.search);
+  const queryApi = params.get("api");
+  if (queryApi) {
+    const clean = normalizeApiUrl(queryApi);
+    localStorage.setItem(STORAGE_KEY, clean);
+    params.delete("api");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", nextUrl);
+    return clean;
+  }
+  const saved = localStorage.getItem(STORAGE_KEY);
+  return saved !== null ? saved : ENV_API_BASE;
+}
+
+async function parseJsonSafe<T = Record<string, unknown>>(res: Response): Promise<T> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    if (res.status === 404) {
+      throw new Error("Backend not connected (404). Click 'Server URL' at the top and paste your Cloudflare Tunnel link.");
+    }
+    if (res.status === 502 || res.status === 503) {
+      throw new Error("Tunnel is online, but your local Docker backend (port 8000) is offline (502).");
+    }
+    throw new Error(`Unexpected non-JSON response from server (HTTP ${res.status}).`);
+  }
+}
 
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined) return "—";
@@ -41,6 +81,11 @@ function formatBytes(bytes: number | null | undefined): string {
 }
 
 export default function App() {
+  const [apiBase, setApiBase] = useState<string>(() => getInitialApiBase());
+  const [apiInput, setApiInput] = useState<string>(() => getInitialApiBase());
+  const [showUrlBar, setShowUrlBar] = useState<boolean>(false);
+  const [connected, setConnected] = useState<boolean>(false);
+
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [visits, setVisits] = useState<number>(0);
   const [uploadMode, setUploadMode] = useState<"file" | "folder">("file");
@@ -67,38 +112,48 @@ export default function App() {
   const selectedTotal = selectedFiles.reduce((a, f) => a + f.size, 0);
   const isOversized = selectedTotal > maxUploadBytes;
 
-  const refreshStatus = async () => {
+  const refreshStatus = async (baseUrl = apiBase) => {
     try {
-      const res = await fetch(`${API_BASE}/api/status`);
+      const res = await fetch(`${baseUrl}/api/status`);
       if (!res.ok) throw new Error("Failed to fetch vault status");
-      const data: VaultStatus = await res.json();
+      const data = await parseJsonSafe<VaultStatus>(res);
       setStatus(data);
+      setConnected(true);
       if (typeof data.visits === "number") {
         setVisits(data.visits);
       }
     } catch {
-      // Silent retry on next action
+      setConnected(false);
+      setStatus(null);
     }
   };
 
   useEffect(() => {
+    let cancelled = false;
     const init = async () => {
       if (!sessionStorage.getItem("sv_visited")) {
-        sessionStorage.setItem("sv_visited", "1");
         try {
-          const vRes = await fetch(`${API_BASE}/api/visit`, { method: "POST" });
+          const vRes = await fetch(`${apiBase}/api/visit`, { method: "POST" });
           if (vRes.ok) {
-            const vData = await vRes.json();
-            if (typeof vData.visits === "number") setVisits(vData.visits);
+            const vData = await parseJsonSafe<{ visits?: number }>(vRes);
+            sessionStorage.setItem("sv_visited", "1");
+            if (!cancelled && typeof vData.visits === "number") {
+              setVisits(vData.visits);
+            }
           }
         } catch {
-          // Ignore network blip
+          // Will retry when backend connects
         }
       }
-      refreshStatus();
+      if (!cancelled) {
+        await refreshStatus(apiBase);
+      }
     };
     init();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBase]);
 
   useEffect(() => {
     const handleMove = (e: MouseEvent) => {
@@ -110,6 +165,22 @@ export default function App() {
     window.addEventListener("mousemove", handleMove, { passive: true });
     return () => window.removeEventListener("mousemove", handleMove);
   }, []);
+
+  const handleSaveApiBase = () => {
+    const clean = normalizeApiUrl(apiInput);
+    setApiInput(clean);
+    setApiBase(clean);
+    if (clean) {
+      localStorage.setItem(STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+    setShowUrlBar(false);
+    if (visualState === "error" && !isOversized) {
+      setVisualState(selectedFiles.length > 0 ? "ready" : "idle");
+      setUploadSummary("");
+    }
+  };
 
   const switchUploadMode = (mode: "file" | "folder") => {
     setUploadMode(mode);
@@ -153,6 +224,13 @@ export default function App() {
   };
 
   const handleUpload = async () => {
+    if (!connected && !apiBase && window.location.hostname.endsWith("vercel.app")) {
+      setShowUrlBar(true);
+      setVisualState("error");
+      setUploadSummary("Paste your Cloudflare Tunnel URL in the Server URL bar above first.");
+      return;
+    }
+
     if (selectedFiles.length === 0 || !version.trim()) {
       setVisualState("error");
       setUploadSummary(`Select a ${uploadMode} and enter a name.`);
@@ -183,9 +261,12 @@ export default function App() {
       initFd.append("filename", selectedFiles[0].name);
       initFd.append("is_dir", String(isDir));
       initFd.append("mode", compressionMode);
-      const initRes = await fetch(`${API_BASE}/api/upload/init`, { method: "POST", body: initFd });
-      if (!initRes.ok) throw new Error((await initRes.json()).detail || "Upload failed");
-      uploadId = (await initRes.json()).upload_id;
+      const initRes = await fetch(`${apiBase}/api/upload/init`, { method: "POST", body: initFd });
+      const initData = await parseJsonSafe<{ upload_id?: string; detail?: string }>(initRes);
+      if (!initRes.ok || !initData.upload_id) {
+        throw new Error(initData.detail || "Upload initialization failed");
+      }
+      uploadId = initData.upload_id;
 
       let uploadedBytes = 0;
       for (const f of selectedFiles) {
@@ -196,12 +277,15 @@ export default function App() {
         do {
           const end = Math.min(offset + CHUNK_SIZE, f.size);
           const chunkFd = new FormData();
-          chunkFd.append("upload_id", uploadId!);
+          chunkFd.append("upload_id", uploadId);
           chunkFd.append("rel_path", relPath);
           chunkFd.append("chunk", f.slice(offset, end), f.name);
 
-          const chunkRes = await fetch(`${API_BASE}/api/upload/chunk`, { method: "POST", body: chunkFd });
-          if (!chunkRes.ok) throw new Error((await chunkRes.json()).detail || "Upload failed");
+          const chunkRes = await fetch(`${apiBase}/api/upload/chunk`, { method: "POST", body: chunkFd });
+          const chunkData = await parseJsonSafe<{ detail?: string }>(chunkRes);
+          if (!chunkRes.ok) {
+            throw new Error(chunkData.detail || "Chunk upload failed");
+          }
 
           uploadedBytes += end - offset;
           offset = end;
@@ -211,10 +295,16 @@ export default function App() {
 
       setVisualState("processing");
       const doneFd = new FormData();
-      doneFd.append("upload_id", uploadId!);
-      const doneRes = await fetch(`${API_BASE}/api/upload/complete`, { method: "POST", body: doneFd });
-      const data = await doneRes.json();
-      if (!doneRes.ok) throw new Error(data.detail || "Upload failed");
+      doneFd.append("upload_id", uploadId);
+      const doneRes = await fetch(`${apiBase}/api/upload/complete`, { method: "POST", body: doneFd });
+      const data = await parseJsonSafe<{
+        original_bytes?: number;
+        compressed_bytes?: number;
+        detail?: string;
+      }>(doneRes);
+      if (!doneRes.ok) {
+        throw new Error(data.detail || "Compression failed");
+      }
 
       setVisualState("done");
       setUploadSummary(
@@ -224,12 +314,12 @@ export default function App() {
       setSelectedFiles([]);
       setUploadPct(0);
       if (fileInputRef.current) fileInputRef.current.value = "";
-      refreshStatus();
+      refreshStatus(apiBase);
     } catch (err) {
       if (uploadId) {
         const abortFd = new FormData();
         abortFd.append("upload_id", uploadId);
-        fetch(`${API_BASE}/api/upload/abort`, { method: "POST", body: abortFd }).catch(() => {});
+        fetch(`${apiBase}/api/upload/abort`, { method: "POST", body: abortFd }).catch(() => {});
       }
       setVisualState("error");
       setUploadSummary((err as Error).message);
@@ -240,9 +330,13 @@ export default function App() {
 
   const handleDelete = async (ver: string) => {
     if (!window.confirm(`Delete '${ver}'?`)) return;
-    const res = await fetch(`${API_BASE}/api/version/${encodeURIComponent(ver)}`, { method: "DELETE" });
-    if (res.ok) {
-      refreshStatus();
+    try {
+      const res = await fetch(`${apiBase}/api/version/${encodeURIComponent(ver)}`, { method: "DELETE" });
+      if (res.ok) {
+        refreshStatus(apiBase);
+      }
+    } catch {
+      // Ignore delete network error
     }
   };
 
@@ -275,14 +369,14 @@ export default function App() {
     formData.append("file", svaultFile);
 
     try {
-      const res = await fetch(`${API_BASE}/api/uncompress`, { method: "POST", body: formData });
-      const data: UncompressResult & { detail?: string } = await res.json();
+      const res = await fetch(`${apiBase}/api/uncompress`, { method: "POST", body: formData });
+      const data = await parseJsonSafe<UncompressResult & { detail?: string }>(res);
       if (!res.ok) throw new Error(data.detail || "Restore failed");
 
       setUncompResult(data);
       setSvaultFile(null);
       if (svaultInputRef.current) svaultInputRef.current.value = "";
-      window.location.href = `${API_BASE}${data.download_url}`;
+      window.location.href = `${apiBase}${data.download_url}`;
     } catch (err) {
       setUncompError((err as Error).message);
     } finally {
@@ -399,7 +493,7 @@ export default function App() {
           align-items: center;
           flex-wrap: wrap;
           gap: 0.75rem;
-          margin-bottom: 1.35rem;
+          margin-bottom: 1.15rem;
         }
         .sv-title {
           margin: 0;
@@ -430,12 +524,37 @@ export default function App() {
           letter-spacing: 0.02em;
           white-space: nowrap;
         }
+        .sv-pill-btn {
+          cursor: pointer;
+          transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .sv-pill-btn:hover {
+          background: #ffffff;
+          border-color: #d98e23;
+        }
+        .sv-pill-warn {
+          border-color: rgba(201, 74, 88, 0.45);
+          color: #b83b4a;
+          background: #fdf2f3;
+        }
         .sv-status-dot {
           width: 7px;
           height: 7px;
           border-radius: 50%;
           background: #e59a24;
           box-shadow: 0 0 0 3px rgba(229, 154, 36, 0.2);
+        }
+        .sv-url-drawer {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 0.55rem;
+          background: rgba(255, 255, 255, 0.9);
+          border: 1px solid rgba(217, 148, 42, 0.42);
+          border-radius: 12px;
+          padding: 0.65rem 0.85rem;
+          margin-bottom: 1.15rem;
+          box-shadow: 0 8px 24px rgba(140, 112, 72, 0.07);
         }
         .sv-stats {
           display: grid;
@@ -816,7 +935,6 @@ export default function App() {
         }
       `}</style>
 
-      {/* Ambient Interactive Background */}
       <div className="sv-ambient" aria-hidden="true">
         <div ref={orbRef} className="sv-orb-wrap">
           <div className={`sv-orb-glow ${isActive ? "is-active" : ""}`} />
@@ -843,11 +961,36 @@ export default function App() {
             <span className="sv-pill">
               Visits · {visits.toLocaleString()}
             </span>
-            <span className="sv-pill">
-              {status ? `${status.workers} Cores` : "Connecting..."}
-            </span>
+            <button
+              type="button"
+              onClick={() => setShowUrlBar((v) => !v)}
+              className={`sv-pill sv-pill-btn ${!connected ? "sv-pill-warn" : ""}`}
+              title="Set or update your Cloudflare Tunnel backend URL"
+            >
+              {connected && status ? `${status.workers} Cores · Server URL` : "Connecting... (Set URL)"}
+            </button>
           </div>
         </header>
+
+        {(showUrlBar || !connected) && (
+          <div className="sv-url-drawer">
+            <span className="sv-stat-label" style={{ whiteSpace: "nowrap" }}>
+              Backend URL
+            </span>
+            <input
+              type="text"
+              placeholder="https://your-tunnel-name.trycloudflare.com"
+              value={apiInput}
+              onChange={(e) => setApiInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleSaveApiBase()}
+              className="sv-input"
+              style={{ flex: 1, minWidth: 220 }}
+            />
+            <button type="button" onClick={handleSaveApiBase} className="sv-btn-primary">
+              Connect
+            </button>
+          </div>
+        )}
 
         <section className="sv-stats">
           <div className="sv-card">
@@ -932,7 +1075,6 @@ export default function App() {
             </button>
           </div>
 
-          {/* Minimal Interactive Status Bar */}
           <div
             className="sv-stage"
             onMouseEnter={() => setStageHovered(true)}
@@ -1006,7 +1148,7 @@ export default function App() {
                   {visualState === "uploading" && `Uploading ${uploadPct}%`}
                   {visualState === "processing" && "Finalizing..."}
                   {visualState === "done" && "Saved"}
-                  {visualState === "error" && "Limit Exceeded"}
+                  {visualState === "error" && (isOversized ? "Limit Exceeded" : "Upload Failed")}
                 </div>
                 {uploadSummary && (
                   <div
@@ -1071,7 +1213,7 @@ export default function App() {
           {uncompResult && (
             <div style={{ marginTop: "0.6rem" }}>
               <a
-                href={`${API_BASE}${uncompResult.download_url}`}
+                href={`${apiBase}${uncompResult.download_url}`}
                 style={{ color: "#b46d0e", fontSize: "0.85rem", fontWeight: 600 }}
               >
                 Download {uncompResult.filename} ({formatBytes(uncompResult.restored_bytes)})
@@ -1119,13 +1261,13 @@ export default function App() {
 
                   <div className="sv-actions">
                     <a
-                      href={`${API_BASE}/api/export/${encodeURIComponent(item.version)}`}
+                      href={`${apiBase}/api/export/${encodeURIComponent(item.version)}`}
                       className="sv-btn-sm sv-btn-accent"
                     >
                       Download .svault
                     </a>
                     <a
-                      href={`${API_BASE}/api/download/${encodeURIComponent(item.version)}`}
+                      href={`${apiBase}/api/download/${encodeURIComponent(item.version)}`}
                       className="sv-btn-sm sv-btn-ghost"
                     >
                       {item.is_dir ? "Download (.zip)" : "Download"}
