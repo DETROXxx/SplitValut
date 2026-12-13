@@ -11,49 +11,6 @@ import type { VaultStatus, UncompressResult } from "./browserEngine";
 
 type UploadVisualState = "idle" | "ready" | "uploading" | "processing" | "done" | "error";
 
-const COUNTER_BASE = "https://api.counterapi.dev/v1/splitvault-vmur/unique-users";
-const UNIQUE_FLAG_KEY = "sv_unique_user_v1";
-const CACHED_COUNT_KEY = "sv_unique_users_cache";
-
-let inFlightUserSync: Promise<number> | null = null;
-
-function fetchUniqueUserCount(): Promise<number> {
-  if (inFlightUserSync) return inFlightUserSync;
-
-  inFlightUserSync = (async () => {
-    const alreadyCounted = localStorage.getItem(UNIQUE_FLAG_KEY) === "1";
-    const localCached = Number(localStorage.getItem(CACHED_COUNT_KEY) || "0");
-
-    try {
-      const endpoint = alreadyCounted ? `${COUNTER_BASE}/` : `${COUNTER_BASE}/up`;
-      const res = await fetch(endpoint);
-      if (!res.ok) throw new Error("Counter request failed");
-      const data: { count?: number } = await res.json();
-
-      if (typeof data.count === "number") {
-        localStorage.setItem(UNIQUE_FLAG_KEY, "1");
-        localStorage.setItem(CACHED_COUNT_KEY, String(data.count));
-        return data.count;
-      }
-    } catch {
-      // Fall back to local state if offline or blocked by content blockers
-    }
-
-    if (!alreadyCounted) {
-      localStorage.setItem(UNIQUE_FLAG_KEY, "1");
-      const nextLocal = localCached + 1;
-      localStorage.setItem(CACHED_COUNT_KEY, String(nextLocal));
-      return nextLocal;
-    }
-
-    return Math.max(1, localCached);
-  })().finally(() => {
-    inFlightUserSync = null;
-  });
-
-  return inFlightUserSync;
-}
-
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined) return "—";
   if (bytes < 1024) return `${bytes} B`;
@@ -77,7 +34,6 @@ function triggerBrowserDownload(blob: Blob, filename: string) {
 
 export default function App() {
   const [status, setStatus] = useState<VaultStatus | null>(null);
-  const [uniqueUsers, setUniqueUsers] = useState<number | null>(null);
   const [uploadMode, setUploadMode] = useState<"file" | "folder">("file");
   const [compressionMode, setCompressionMode] = useState<"lossless" | "compact">("lossless");
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -112,16 +68,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    let cancelled = false;
-
-    fetchUniqueUserCount().then((count) => {
-      if (!cancelled) setUniqueUsers(count);
-    });
     refreshStatus();
-
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   useEffect(() => {
@@ -836,9 +783,6 @@ export default function App() {
             <span className="sv-pill">
               <span className="sv-status-dot" />
               {isActive ? "ACTIVE" : "BROWSER ENGINE"}
-            </span>
-            <span className="sv-pill">
-              Users · {uniqueUsers !== null ? uniqueUsers.toLocaleString() : "…"}
             </span>
             <span className="sv-pill">
               {coreCount} Device Cores
