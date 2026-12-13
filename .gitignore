@@ -7,3 +7,5 @@ temp_downloads/
 __pycache__/
 *.pyc
 .env
+web_vault_data/
+__pycache__/
