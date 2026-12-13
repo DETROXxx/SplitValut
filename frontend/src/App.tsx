@@ -11,6 +11,8 @@ import type { VaultStatus, UncompressResult } from "./browserEngine";
 
 type UploadVisualState = "idle" | "ready" | "uploading" | "processing" | "done" | "error";
 
+const COUNTER_BASE = "https://api.counterapi.dev/v1/splitvault-vmur/global-visits";
+
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined) return "—";
   if (bytes < 1024) return `${bytes} B`;
@@ -34,7 +36,7 @@ function triggerBrowserDownload(blob: Blob, filename: string) {
 
 export default function App() {
   const [status, setStatus] = useState<VaultStatus | null>(null);
-  const [visits, setVisits] = useState<number>(1);
+  const [visits, setVisits] = useState<number | null>(null);
   const [uploadMode, setUploadMode] = useState<"file" | "folder">("file");
   const [compressionMode, setCompressionMode] = useState<"lossless" | "compact">("lossless");
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -69,16 +71,44 @@ export default function App() {
   };
 
   useEffect(() => {
-    const raw = Number(localStorage.getItem("sv_local_visits") || "0");
-    if (!sessionStorage.getItem("sv_visited")) {
-      sessionStorage.setItem("sv_visited", "1");
-      const next = raw + 1;
-      localStorage.setItem("sv_local_visits", String(next));
-      setVisits(next);
-    } else {
-      setVisits(Math.max(1, raw));
-    }
+    let cancelled = false;
+
+    const syncGlobalVisits = async () => {
+      const alreadyCounted = sessionStorage.getItem("sv_visited") === "1";
+      const localCached = Number(localStorage.getItem("sv_local_visits") || "0");
+
+      try {
+        const endpoint = alreadyCounted ? `${COUNTER_BASE}/` : `${COUNTER_BASE}/up`;
+        const res = await fetch(endpoint);
+        if (!res.ok) throw new Error("Counter request failed");
+        const data: { count?: number } = await res.json();
+
+        if (typeof data.count === "number") {
+          sessionStorage.setItem("sv_visited", "1");
+          localStorage.setItem("sv_local_visits", String(data.count));
+          if (!cancelled) setVisits(data.count);
+          return;
+        }
+      } catch {
+        // Fall back to local count if offline or blocked by tracker blockers
+      }
+
+      if (!alreadyCounted) {
+        sessionStorage.setItem("sv_visited", "1");
+        const nextLocal = localCached + 1;
+        localStorage.setItem("sv_local_visits", String(nextLocal));
+        if (!cancelled) setVisits(nextLocal);
+      } else if (!cancelled) {
+        setVisits(Math.max(1, localCached));
+      }
+    };
+
+    syncGlobalVisits();
     refreshStatus();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -795,7 +825,7 @@ export default function App() {
               {isActive ? "ACTIVE" : "BROWSER ENGINE"}
             </span>
             <span className="sv-pill">
-              Visits · {visits.toLocaleString()}
+              Visits · {visits !== null ? visits.toLocaleString() : "…"}
             </span>
             <span className="sv-pill">
               {coreCount} Device Cores
@@ -951,7 +981,7 @@ export default function App() {
 
               <div className="sv-stage-meta">
                 <div style={{ fontSize: "0.84rem", fontWeight: 650, color: accentColor }}>
-                  {visualState === "idle" && "Ready (100% On-Device)"}
+                  {visualState === "idle" && "Ready (On-Device)"}
                   {visualState === "ready" &&
                     (uploadMode === "folder"
                       ? `${selectedFiles.length} files · ${formatBytes(selectedTotal)}`
